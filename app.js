@@ -282,8 +282,9 @@ async function initZoom() {
       zoom.sdk.onMeetingConfigChanged(() => refreshZoomRooms());
     }
 
-    await refreshZoomRooms();
-    setMessage("Zoom verbunden", "Raeume koennen jetzt direkt ueber Zoom verwaltet werden.");
+    if (await refreshZoomRooms()) {
+      setMessage("Zoom verbunden", "Raeume koennen jetzt direkt ueber Zoom verwaltet werden.");
+    }
   } catch (error) {
     zoom.ready = false;
     setMessage("Demo-Modus", cleanError(error));
@@ -293,19 +294,23 @@ async function initZoom() {
 }
 
 async function refreshZoomRooms() {
-  if (!zoom.ready || !hasApi("getBreakoutRoomList")) return;
-
   try {
+    assertZoomApi("getBreakoutRoomList");
     const response = await zoom.sdk.getBreakoutRoomList();
-    zoom.rooms = Array.isArray(response?.rooms) ? response.rooms : [];
-    zoom.roomState = response?.state || "bereit";
+    if (!Array.isArray(response?.rooms) || (response.rooms.length === 0 && response.state !== "closed")) {
+      throw new Error("Zoom hat keine eindeutige Raumliste geliefert.");
+    }
+    zoom.rooms = response.rooms;
+    zoom.roomState = response.state || "bereit";
   } catch (error) {
-    zoom.rooms = [];
-    zoom.roomState = "nicht bereit";
+    zoom.roomState = "Raumliste nicht lesbar";
     setMessage("Zoom-Raeume nicht lesbar", cleanError(error));
+    render();
+    return null;
   }
 
   render();
+  return zoom.rooms;
 }
 
 async function createRoomsInZoom() {
@@ -313,11 +318,18 @@ async function createRoomsInZoom() {
   const names = sanitizeRooms(preset.rooms);
   if (names.length === 0) {
     setMessage("Keine Raeume", "Lege mindestens einen Raumnamen an.");
-    return;
+    return false;
   }
 
   assertZoomApi("createBreakoutRooms");
   assertZoomApi("configureBreakoutRooms");
+
+  const rooms = await refreshZoomRooms();
+  if (!rooms) return false;
+  if (rooms.length > 0) {
+    setMessage("Zoom-Raeume vorhanden", "Die vorhandenen Raeume wurden beibehalten. Du kannst sie oeffnen oder umbenennen.");
+    return false;
+  }
 
   await zoom.sdk.createBreakoutRooms({
     numberOfRooms: names.length,
@@ -333,8 +345,14 @@ async function createRoomsInZoom() {
     countDown: Number(state.options.countDown) || 0
   });
 
-  await refreshZoomRooms();
+  const createdRooms = await refreshZoomRooms();
+  if (!createdRooms) return false;
+  if (createdRooms.length === 0) {
+    setMessage("Raeume noch nicht sichtbar", "Pruefe die Raumliste in Zoom.");
+    return false;
+  }
   setMessage("Raeume angelegt", `${names.length} Raeume wurden an Zoom gesendet.`);
+  return true;
 }
 
 async function renameRoomsInZoom() {
@@ -343,8 +361,9 @@ async function renameRoomsInZoom() {
   assertZoomApi("getBreakoutRoomList");
   assertZoomApi("renameBreakoutRoom");
 
-  await refreshZoomRooms();
-  const pairs = zoom.rooms.slice(0, names.length).map((room, index) => ({
+  const rooms = await refreshZoomRooms();
+  if (!rooms) return;
+  const pairs = rooms.slice(0, names.length).map((room, index) => ({
     uuid: room.breakoutRoomId,
     name: names[index]
   }));
@@ -355,7 +374,7 @@ async function renameRoomsInZoom() {
   }
 
   await Promise.all(pairs.map((room) => zoom.sdk.renameBreakoutRoom(room)));
-  await refreshZoomRooms();
+  if (!(await refreshZoomRooms())) return;
   setMessage("Namen aktualisiert", `${pairs.length} Zoom-Raeume wurden umbenannt.`);
 }
 
@@ -363,21 +382,19 @@ async function openRooms() {
   assertZoomApi("getBreakoutRoomList");
   assertZoomApi("openBreakoutRooms");
 
-  await refreshZoomRooms();
-  if (zoom.rooms.length === 0) {
-    await createRoomsInZoom();
-    await refreshZoomRooms();
-  }
+  const rooms = await refreshZoomRooms();
+  if (!rooms) return;
+  if (rooms.length === 0 && !(await createRoomsInZoom())) return;
 
   await zoom.sdk.openBreakoutRooms();
-  await refreshZoomRooms();
+  if (!(await refreshZoomRooms())) return;
   setMessage("Raeume geoeffnet", "Zoom hat die Breakout Rooms geoeffnet.");
 }
 
 async function closeRooms() {
   assertZoomApi("closeBreakoutRooms");
   await zoom.sdk.closeBreakoutRooms();
-  await refreshZoomRooms();
+  if (!(await refreshZoomRooms())) return;
   setMessage("Raeume geschlossen", "Zoom hat die Breakout Rooms geschlossen.");
 }
 
@@ -387,13 +404,18 @@ function cleanError(error) {
   return error.message || error.reason || JSON.stringify(error);
 }
 
+let zoomActionRunning = false;
+
 async function runAction(button, busyLabel, action) {
+  if (zoomActionRunning) return;
+  zoomActionRunning = true;
   setBusy(button, true, busyLabel);
   try {
     await action();
   } catch (error) {
     setMessage("Aktion nicht moeglich", cleanError(error));
   } finally {
+    zoomActionRunning = false;
     setBusy(button, false);
     render();
   }
